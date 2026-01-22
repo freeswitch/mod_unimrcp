@@ -772,8 +772,13 @@ static switch_status_t audio_queue_read(audio_queue_t *queue, void *data, switch
 		queue->waiting = 0;
 	}
 
-	if (switch_buffer_inuse(queue->buffer) < requested) {
-		requested = switch_buffer_inuse(queue->buffer);
+	switch_size_t in_buffer = switch_buffer_inuse(queue->buffer);
+	if (in_buffer < requested) {
+#ifdef MOD_UNIMRCP_DEBUG_AUDIO_QUEUE
+		switch_log_printf(SWITCH_CHANNEL_UUID_LOG(queue->session_uuid), SWITCH_LOG_DEBUG, "(%s) audio queue underflow! read total = %ld\trequested = %ld\tavailable = %ld\tblock = %d\n", queue->name,
+						  queue->read_bytes, requested, in_buffer, block);
+#endif
+		requested = in_buffer;
 	}
 	if (requested == 0) {
 		*data_len = 0;
