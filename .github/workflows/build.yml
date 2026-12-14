@@ -102,10 +102,6 @@ jobs:
         }}
     secrets:
       GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
-      HOSTNAME: ${{ secrets.HOSTNAME }}
-      PROXY_URL: ${{ secrets.PROXY_URL }}
-      USERNAME: ${{ secrets.USERNAME }}
-      TELEPORT_TOKEN: ${{ secrets.TELEPORT_TOKEN }}
       REPO_USERNAME: ${{ secrets.FSE_USERNAME }}
       REPO_PASSWORD: ${{ secrets.FSE_PASSWORD }}
 
@@ -152,10 +148,6 @@ jobs:
         }}
     secrets:
       GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
-      HOSTNAME: ${{ secrets.HOSTNAME }}
-      PROXY_URL: ${{ secrets.PROXY_URL }}
-      USERNAME: ${{ secrets.USERNAME }}
-      TELEPORT_TOKEN: ${{ secrets.TELEPORT_TOKEN }}
       REPO_USERNAME: "signalwire"
       REPO_PASSWORD: ${{ needs.issue-token.outputs.token }}
 
