@@ -924,7 +924,7 @@ static switch_status_t speech_channel_destroy(speech_channel_t *schannel)
 		/* Terminate the MRCP session if not already done */
 		if (schannel->mutex) {
 			switch_mutex_lock(schannel->mutex);
-			if (schannel->state != SPEECH_CHANNEL_CLOSED) {
+			if (schannel->state != SPEECH_CHANNEL_CLOSED && schannel->unimrcp_session) {
 				int warned = 0;
 				mrcp_application_session_terminate(schannel->unimrcp_session);
 				/* wait forever for session to terminate.  Log WARNING if this starts taking too long */
@@ -1032,6 +1032,8 @@ static switch_status_t speech_channel_open(speech_channel_t *schannel, profile_t
 	if ((termination = speech_channel_create_mpf_termination(schannel)) == NULL) {
 		switch_log_printf(SWITCH_CHANNEL_UUID_LOG(schannel->session_uuid), SWITCH_LOG_ERROR, "(%s) Unable to create termination with %s\n", schannel->name, profile->name);
 		mrcp_application_session_destroy(schannel->unimrcp_session);
+		schannel->unimrcp_session = NULL;
+		schannel->unimrcp_channel = NULL;
 		status = SWITCH_STATUS_FALSE;
 		goto done;
 	}
@@ -1043,6 +1045,8 @@ static switch_status_t speech_channel_open(speech_channel_t *schannel, profile_t
 	if ((schannel->unimrcp_channel = mrcp_application_channel_create(schannel->unimrcp_session, resource_type, termination, NULL, schannel)) == NULL) {
 		switch_log_printf(SWITCH_CHANNEL_UUID_LOG(schannel->session_uuid), SWITCH_LOG_ERROR, "(%s) Unable to create channel with %s\n", schannel->name, profile->name);
 		mrcp_application_session_destroy(schannel->unimrcp_session);
+		schannel->unimrcp_session = NULL;
+		schannel->unimrcp_channel = NULL;
 		status = SWITCH_STATUS_FALSE;
 		goto done;
 	}
@@ -1051,6 +1055,8 @@ static switch_status_t speech_channel_open(speech_channel_t *schannel, profile_t
 	if (mrcp_application_channel_add(schannel->unimrcp_session, schannel->unimrcp_channel) != TRUE) {
 		switch_log_printf(SWITCH_CHANNEL_UUID_LOG(schannel->session_uuid), SWITCH_LOG_ERROR, "(%s) Unable to add channel to session with %s\n", schannel->name, profile->name);
 		mrcp_application_session_destroy(schannel->unimrcp_session);
+		schannel->unimrcp_session = NULL;
+		schannel->unimrcp_channel = NULL;
 		status = SWITCH_STATUS_FALSE;
 		goto done;
 	}
@@ -1838,7 +1844,6 @@ static apt_bool_t speech_on_session_terminate(mrcp_application_t *application, m
 	speech_channel_t *schannel = (speech_channel_t *) mrcp_application_session_object_get(session);
 	switch_event_t *event = NULL;
 	switch_log_printf(SWITCH_CHANNEL_UUID_LOG(schannel->session_uuid), SWITCH_LOG_DEBUG, "(%s) Destroying MRCP session\n", schannel->name);
-	mrcp_application_session_destroy(session);
 
 	/* notify of channel close */
 	if (schannel->channel_opened && globals.enable_profile_events) {
@@ -1853,7 +1858,26 @@ static apt_bool_t speech_on_session_terminate(mrcp_application_t *application, m
 			switch_event_fire(&event);
 		}
 	}
-	speech_channel_set_state(schannel, SPEECH_CHANNEL_CLOSED);
+
+	switch_mutex_lock(schannel->mutex);
+
+	/* The MRCP session pools own the session, channel, audio stream and DTMF generator.
+	 * Drop all pointers into those pools before destroying the session to avoid use-after-free. */
+	if (schannel->unimrcp_session == session) {
+		schannel->unimrcp_session = NULL;
+	}
+	schannel->unimrcp_channel = NULL;
+	if (schannel->type == SPEECH_CHANNEL_RECOGNIZER && schannel->data) {
+		recognizer_data_t *r = (recognizer_data_t *) schannel->data;
+		r->dtmf_generator = NULL;
+		r->dtmf_generator_active = 0;
+		r->unimrcp_stream = NULL;
+	}
+
+	mrcp_application_session_destroy(session);
+	speech_channel_set_state_unlocked(schannel, SPEECH_CHANNEL_CLOSED);
+
+	switch_mutex_unlock(schannel->mutex);
 
 	return TRUE;
 }
@@ -3431,6 +3455,7 @@ static switch_status_t recog_asr_close(switch_asr_handle_t *ah, switch_asr_flag_
 		if (r->dtmf_generator) {
 			r->dtmf_generator_active = 0;
 			mpf_dtmf_generator_destroy(r->dtmf_generator);
+			r->dtmf_generator = NULL;
 		}
 		if (r->result_headers) {
 			switch_event_destroy(&r->result_headers);
@@ -3468,16 +3493,21 @@ static switch_status_t recog_asr_feed_dtmf(switch_asr_handle_t *ah, const switch
 	speech_channel_t *schannel = (speech_channel_t *) ah->private_info;
 	recognizer_data_t *r = (recognizer_data_t *) schannel->data;
 	char digits[2];
+	switch_status_t status = SWITCH_STATUS_SUCCESS;
 
+	switch_mutex_lock(schannel->mutex);
+	if (schannel->state == SPEECH_CHANNEL_CLOSED || schannel->state == SPEECH_CHANNEL_ERROR ||
+		!schannel->unimrcp_session || !r->unimrcp_stream) {
+		switch_log_printf(SWITCH_CHANNEL_UUID_LOG(schannel->session_uuid), SWITCH_LOG_ERROR, "(%s) Cannot queue DTMF: No UniMRCP stream object open\n", schannel->name);
+		status = SWITCH_STATUS_FALSE;
+		goto done;
+	}
 	if (!r->dtmf_generator) {
-		if (!r->unimrcp_stream) {
-			switch_log_printf(SWITCH_CHANNEL_UUID_LOG(schannel->session_uuid), SWITCH_LOG_ERROR, "(%s) Cannot queue DTMF: No UniMRCP stream object open\n", schannel->name);
-			return SWITCH_STATUS_FALSE;
-		}
 		r->dtmf_generator = mpf_dtmf_generator_create(r->unimrcp_stream, schannel->unimrcp_session->pool);
 		if (!r->dtmf_generator) {
 			switch_log_printf(SWITCH_CHANNEL_UUID_LOG(schannel->session_uuid), SWITCH_LOG_ERROR, "(%s) Cannot queue DTMF: Failed to create DTMF generator\n", schannel->name);
-			return SWITCH_STATUS_FALSE;
+			status = SWITCH_STATUS_FALSE;
+			goto done;
 		}
 	}
 
@@ -3487,7 +3517,9 @@ static switch_status_t recog_asr_feed_dtmf(switch_asr_handle_t *ah, const switch
 	mpf_dtmf_generator_enqueue(r->dtmf_generator, digits);
 	r->dtmf_generator_active = 1;
 
-	return SWITCH_STATUS_SUCCESS;
+  done:
+	switch_mutex_unlock(schannel->mutex);
+	return status;
 }
 
 /**
@@ -3759,7 +3791,11 @@ static apt_bool_t recog_stream_open(mpf_audio_stream_t *stream, mpf_codec_t *cod
 	speech_channel_t *schannel = (speech_channel_t *) stream->obj;
 	recognizer_data_t *r = (recognizer_data_t *) schannel->data;
 
-	r->unimrcp_stream = stream;
+	switch_mutex_lock(schannel->mutex);
+	if (schannel->unimrcp_session) {
+		r->unimrcp_stream = stream;
+	}
+	switch_mutex_unlock(schannel->mutex);
 
 	return TRUE;
 }
@@ -3786,7 +3822,7 @@ static apt_bool_t recog_stream_read(mpf_audio_stream_t *stream, mpf_frame_t *fra
 	}
 
 	switch_mutex_lock(schannel->mutex);
-	if (r->dtmf_generator_active) {
+	if (r->dtmf_generator_active && r->dtmf_generator) {
 		if (!mpf_dtmf_generator_put_frame(r->dtmf_generator, frame)) {
 			if (!mpf_dtmf_generator_sending(r->dtmf_generator))
 				r->dtmf_generator_active = 0;
